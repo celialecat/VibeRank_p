@@ -1,0 +1,454 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  CANDIDATE
+  EMPLOYER
+  ADMIN
+}
+
+enum RepositoryMode {
+  OPEN_SOURCE
+  ENTERPRISE_RAW
+  PLATFORM_CURATED
+  ENTERPRISE_ADHOC_SANITIZED
+}
+
+enum AssessmentKind {
+  VIBE_CODING
+  AI_JUDGE
+}
+
+/// Where a problem in the bank comes from. One value per Problem Generation Engine
+/// branch, plus the hand-written ones, so the bank can be filtered by provenance and
+/// a whole origin can be retired if its licensing or contamination story changes.
+enum ProblemOrigin {
+  MANUAL
+  GITHUB_PR
+  MUTATION_SABOTAGE
+  OPEN_DATASET
+  SYNTHETIC_EVOL
+  RESEARCH_PAPER
+}
+
+enum ProblemTrack {
+  ALGORITHMS
+  MATHEMATICS
+  BRAIN_TEASER
+  REPO_REPAIR
+}
+
+/// Coarse buckets the whole bank shares, so problems from different origins can be
+/// compared and sampled together. The finer per-origin score stays in `provenance`.
+enum ProblemDifficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+
+enum SessionStatus {
+  CREATED
+  PROVISIONING
+  RUNNING
+  SUBMITTED
+  SCORED
+  FAILED
+  EXPIRED
+}
+
+enum SandboxProvider {
+  E2B
+  DOCKER
+}
+
+enum TelemetryEventType {
+  AGENT_PROMPT
+  AGENT_COMPLETION
+  CONTEXT_ATTACHMENT
+  DIFF_REVIEW_START
+  DIFF_REVIEW_END
+  DIFF_ACCEPTED
+  DIFF_REJECTED
+  HALLUCINATION_FLAGGED
+  TEST_AUTHORED
+  TEST_RUN
+  SECURITY_INCIDENT
+  TOOL_INVOCATION
+  SESSION_SUBMITTED
+}
+
+enum SanitizationStatus {
+  PENDING
+  RUNNING
+  READY
+  FAILED
+}
+
+enum PracticeAttemptStatus {
+  PASSED
+  FAILED
+  ERROR
+}
+
+enum JudgeRole {
+  JUDGE
+  CANDIDATE
+  SYSTEM
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users        User[]
+  config       EmployerConfig?
+  repositories RepositoryConfig[]
+  assessments  Assessment[]
+}
+
+model User {
+  id             String   @id @default(cuid())
+  email          String   @unique
+  name           String?
+  role           UserRole @default(CANDIDATE)
+  organizationId String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization      Organization?       @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  practiceAccount   PracticeAccount?
+  candidateSessions AssessmentSession[] @relation("CandidateSessions")
+  authoredRepos     RepositoryConfig[]  @relation("RepoAuthor")
+
+  @@index([organizationId])
+}
+
+/// Employer-level policy: which assistant model candidates get, which tools are
+/// unlocked in the sandbox, how harsh the AI Judge is.
+model EmployerConfig {
+  id                  String   @id @default(cuid())
+  organizationId      String   @unique
+  agentModel          String   @default("gpt-4o")
+  judgeModel          String   @default("gpt-4o")
+  /// 0 = coaching, 100 = ruthless. Drives the judge system prompt.
+  judgeSeverity       Int      @default(60)
+  hintBudget          Int      @default(3)
+  allowTerminal       Boolean  @default(true)
+  allowBrowser        Boolean  @default(false)
+  allowLinter         Boolean  @default(true)
+  allowInternet       Boolean  @default(false)
+  tokenBudget         Int      @default(180000)
+  timeLimitMin        Int      @default(90)
+  /// Injects fake APIs / hallucinated snippets the candidate is expected to catch.
+  plantHallucinations Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// One row per exercise codebase, whatever the ingestion mode.
+model RepositoryConfig {
+  id             String         @id @default(cuid())
+  organizationId String?
+  authorId       String?
+  mode           RepositoryMode
+  label          String
+  /// Clone target for OPEN_SOURCE / ENTERPRISE_RAW.
+  gitUrl         String?
+  gitRef         String?
+  /// Pinned commit so every candidate gets a byte-identical tree.
+  commitSha      String?
+  /// Reference to the platform bank for PLATFORM_CURATED.
+  curatedSlug    String?
+  /// Name of the secret holding the installation token — never the token itself.
+  tokenSecretRef String?
+  setupCommand   String?
+  testCommand    String?
+  /// Employer-authored acceptance checks the candidate never sees.
+  hiddenTests    Json?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization?       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  author       User?               @relation("RepoAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  assessments  Assessment[]
+  snapshots    SanitizedSnapshot[]
+
+  @@index([organizationId, mode])
+}
+
+/// Platform-authored trap repository (mode 3), stored inline so a sandbox can be
+/// seeded without any network access.
+model CuratedRepository {
+  id           String             @id @default(cuid())
+  slug         String             @unique
+  title        String
+  track        String
+  origin       ProblemOrigin      @default(MANUAL)
+  difficulty   ProblemDifficulty  @default(MEDIUM)
+  /// Free-form origin key (`pallets/click#3498`, mutation target, …) for dedup and audit.
+  sourceRef    String?
+  license      String?
+  /// Ticket handed to the candidate; the diff that created the mission stays server-side.
+  ticket       String?
+  /// { operator, expectedFailure, verdict, solver, … } kept verbatim from the engine.
+  provenance   Json?
+  /// Derived corpora need a human pass before they reach a real candidate.
+  needsReview  Boolean            @default(false)
+  brief        String
+  /// Full file tree: { "src/app.ts": "…" }.
+  files        Json
+  /// Documented traps: legacy smells, planted vulnerabilities, invariants to keep.
+  plantedFlaws Json
+  hiddenTests  Json?
+  setupCommand String?
+  testCommand  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+/// Immutable, obfuscated copy of an employer repository (mode 4).
+model SanitizedSnapshot {
+  id                 String             @id @default(cuid())
+  repositoryConfigId String
+  status             SanitizationStatus @default(PENDING)
+  model              String
+  /// Object storage key of the sanitized bundle.
+  artifactUrl        String?
+  /// { secretsStripped, identifiersRenamed, filesTouched, ... }
+  report             Json?
+  error              String?
+  createdAt          DateTime           @default(now())
+  completedAt        DateTime?
+
+  repositoryConfig RepositoryConfig @relation(fields: [repositoryConfigId], references: [id], onDelete: Cascade)
+
+  @@index([repositoryConfigId, status])
+}
+
+/// An exercise template an employer sends to candidates.
+model Assessment {
+  id                 String         @id @default(cuid())
+  organizationId     String
+  repositoryConfigId String?
+  kind               AssessmentKind
+  title              String
+  brief              String
+  /// AI Judge problem statement + reference solution (never streamed to the candidate).
+  problemId          String?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+
+  organization     Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  repositoryConfig RepositoryConfig?   @relation(fields: [repositoryConfigId], references: [id], onDelete: SetNull)
+  problem          JudgeProblem?       @relation(fields: [problemId], references: [id], onDelete: SetNull)
+  sessions         AssessmentSession[]
+
+  @@index([organizationId, kind])
+}
+
+model AssessmentSession {
+  id              String           @id @default(cuid())
+  assessmentId    String
+  candidateId     String
+  /// Problem drawn from the bank for this session; overrides the assessment default so
+  /// two candidates on the same assessment do not necessarily get the same problem.
+  problemId       String?
+  status          SessionStatus    @default(CREATED)
+  sandboxProvider SandboxProvider?
+  /// Provider-side handle (E2B sandbox id or Docker container id).
+  sandboxId       String?
+  workdir         String?
+  /// git diff --stat baseline captured right after provisioning.
+  baselineSha     String?
+  startedAt       DateTime?
+  submittedAt     DateTime?
+  expiresAt       DateTime?
+  failureReason   String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  assessment  Assessment       @relation(fields: [assessmentId], references: [id], onDelete: Cascade)
+  problem     JudgeProblem?    @relation(fields: [problemId], references: [id], onDelete: SetNull)
+  candidate   User             @relation("CandidateSessions", fields: [candidateId], references: [id], onDelete: Cascade)
+  events      TelemetryEvent[]
+  telemetry   TelemetryLog?
+  judgeTurns  JudgeMessage[]
+  judgeReport JudgeReport?
+
+  @@index([assessmentId, status])
+  @@index([candidateId])
+}
+
+/// Raw append-only stream sent by the frontend / sandbox hooks.
+model TelemetryEvent {
+  id         String             @id @default(cuid())
+  sessionId  String
+  type       TelemetryEventType
+  /// Event-specific payload: prompt tokens, attached file sizes, diff stats…
+  payload    Json
+  occurredAt DateTime
+  createdAt  DateTime           @default(now())
+
+  session AssessmentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, type])
+  @@index([sessionId, occurredAt])
+}
+
+/// Derived scores — one row per session, recomputed by the TelemetryAnalyzer.
+model TelemetryLog {
+  id        String @id @default(cuid())
+  sessionId String @unique
+
+  turnarounds             Int      @default(0)
+  promptTokens            Int      @default(0)
+  completionTokens        Int      @default(0)
+  /// contextBytes / repoBytes, 0..1
+  contextEfficiency       Float    @default(0)
+  contextBytes            Int      @default(0)
+  repoBytes               Int      @default(0)
+  linesAdded              Int      @default(0)
+  linesRemoved            Int      @default(0)
+  filesChanged            Int      @default(0)
+  /// Seconds spent with a diff open before accepting it.
+  auditSeconds            Int      @default(0)
+  hallucinationsPlanted   Int      @default(0)
+  hallucinationsCaught    Int      @default(0)
+  testsAuthoredBeforeImpl Int      @default(0)
+  securityIncidents       Int      @default(0)
+  timeToSolveSeconds      Int      @default(0)
+  hiddenTestsPassed       Int      @default(0)
+  hiddenTestsTotal        Int      @default(0)
+  /// 0..100 composite used for ranking.
+  score                   Int      @default(0)
+  /// Per-signal breakdown kept for the employer report.
+  breakdown               Json?
+  computedAt              DateTime @default(now())
+
+  session AssessmentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+}
+
+/// Problem bank for AI Judge mode. `referenceSolution` is server-only.
+/// The unified problem bank: every algorithmic / mathematical / brain-teaser problem,
+/// whatever branch of the Problem Generation Engine produced it, classified by origin
+/// and difficulty so the judge and the practice area can sample from one place.
+model JudgeProblem {
+  id                String            @id @default(cuid())
+  slug              String            @unique
+  title             String
+  track             ProblemTrack      @default(ALGORITHMS)
+  origin            ProblemOrigin     @default(MANUAL)
+  difficulty        ProblemDifficulty @default(MEDIUM)
+  /// 1-5 within the difficulty bucket, used to order a practice ladder.
+  difficultyScore   Int               @default(3)
+  statement         String
+  referenceSolution String
+  optimalComplexity String
+  /// pytest source the submission is graded against; null for discussion-only problems.
+  unitTests         String?
+  /// Ordered conceptual hints the judge may reveal, each costing a penalty.
+  hints             Json
+  tags              String[]
+  /// Upstream identity (`codeparrot/apps#0`, `arXiv:2607.21337v1`, seed lineage, …).
+  sourceRef         String?
+  license           String?
+  /// How likely the statement is in a model's training data — high for public datasets.
+  contaminationRisk String?
+  /// Everything the generating branch recorded: dataset notes, lineage, oracle result.
+  provenance        Json?
+  /// True for machine-derived problems no human has signed off on yet.
+  needsReview       Boolean           @default(false)
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  assessments      Assessment[]
+  sessions         AssessmentSession[]
+  practiceAttempts PracticeAttempt[]
+
+  @@index([track, difficulty, origin])
+}
+
+model JudgeMessage {
+  id           String    @id @default(cuid())
+  sessionId    String
+  role         JudgeRole
+  content      String
+  /// Editor snapshot attached to a candidate turn.
+  codeSnapshot String?
+  /// Judge-side bookkeeping: hint level used, stall detected, etc.
+  meta         Json?
+  createdAt    DateTime  @default(now())
+
+  session AssessmentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+}
+
+/// Hidden employer-facing verdict produced at the end of a judge session.
+model JudgeReport {
+  id                 String   @id @default(cuid())
+  sessionId          String   @unique
+  logicScore         Int
+  complexityScore    Int
+  rigorScore         Int
+  communicationScore Int
+  hintsUsed          Int
+  claimedComplexity  String?
+  verdict            String
+  strengths          String[]
+  weaknesses         String[]
+  raw                Json
+  model              String
+  createdAt          DateTime @default(now())
+
+  session AssessmentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+}
+
+/// Self-serve practice account: the LeetCode-style training area, outside any employer
+/// assessment. Deliberately separate from the B2B flow — a practice attempt is never
+/// visible to an employer and never scored as an assessment.
+model PracticeAccount {
+  id           String   @id @default(cuid())
+  userId       String   @unique
+  handle       String   @unique
+  /// scrypt(password, per-account salt); the plaintext never leaves the request.
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user     User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attempts PracticeAttempt[]
+}
+
+/// One graded run of a candidate's solution against a bank problem's tests.
+model PracticeAttempt {
+  id         String                @id @default(cuid())
+  accountId  String
+  problemId  String
+  language   String                @default("python")
+  code       String
+  status     PracticeAttemptStatus
+  passed     Int                   @default(0)
+  failed     Int                   @default(0)
+  /// Truncated runner output shown back to the candidate.
+  output     String
+  durationMs Int                   @default(0)
+  createdAt  DateTime              @default(now())
+
+  account PracticeAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  problem JudgeProblem    @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt])
+  @@index([problemId, status])
+}
